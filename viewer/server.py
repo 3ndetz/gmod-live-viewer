@@ -64,7 +64,7 @@ PAGE = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
  <div><b>AgiBox viewer</b> <span class="k" id="fps"></span></div>
  <div class="k">карта: <span id="map">—</span> · энтить: <span id="cnt">0</span> · игроки: <span id="np">0</span> · мир: <span id="cnt3d">—</span></div>
  <div>камера: <select id="cam"><option value="top">обзор сверху</option></select></div>
- <div class="k">ЛКМ-тащить — вертеть · колесо — зум (в обзоре)</div>
+ <div class="k">ЛКМ — тащить карту · ПКМ — вертеть · колесо — зум<br>двойной клик — подлететь · N — на север</div>
  <div class="leg">
   <span style="color:#38d060">▮</span> игрок&nbsp; <span style="color:#4a7bd0">▮</span> бот&nbsp; <span style="color:#d05a4a">▮</span> взрывчатка<br>
   <span style="color:#8a5ad0">▮</span> NPC&nbsp; <span style="color:#9aa6b3">▮</span> пропы&nbsp; <span style="color:#ffe08a">▲</span> куда смотрит
@@ -82,7 +82,28 @@ let scene,cam,rend,grid,worldMesh=null;
 let entMeshes=[],plMeshes=[],plLabels=[];
 let camCenter=new THREE.Vector3(), camInit=false;
 let state={players:[],ents:[]};
-let orbit={yaw:0.7,pitch:0.9,dist:60,tx:0,ty:0,tz:0},drag=false,lx=0,ly=0;
+
+// УПРАВЛЕНИЕ КАМЕРОЙ — по мотивам BlueMap (веб-карта Minecraft).
+// Камера не двигается напрямую: она чистая функция от четырёх чисел (точка-цель,
+// поворот, наклон, дистанция). Ввод только КОПИТСЯ в аккумуляторах, а каждый
+// кадр из них съедается доля и остаток затухает — отсюда инерция и «дорогое»
+// ощущение. Суммарное перемещение при этом не теряется, просто размазывается.
+const CAM={pos:new THREE.Vector3(),rot:0.7,angle:0.9,dist:60};
+const acc={panX:0,panY:0,rot:0,ang:0,zoom:0};
+let avgDt=16.7, camFollow=false;
+const MIN_DIST=6, MAX_DIST=4000, FULL_DIST=900;   // FULL_DIST — «вся карта в кадре»
+
+function damp(stiff,dt){return THREE.MathUtils.clamp(stiff*dt/16.666,0,1);}
+function softMin(v,m,s){return v>=m?v:(m-v<1e-4?m:v+(m-v)*s);}
+function softMax(v,m,s){return v<=m?v:(v-m<1e-4?m:v-(v-m)*s);}
+function softClamp(v,a,b,s){return softMax(softMin(v,a,s),b,s);}
+// Чем дальше отъехал — тем больше вид сверху; вблизи наклон свободный.
+function maxAngleFor(d){
+  const k=1/(FULL_DIST-MIN_DIST);
+  return THREE.MathUtils.clamp((1-Math.sqrt(Math.max(d-MIN_DIST,1e-3)*k))*Math.PI/2,0,Math.PI/2);
+}
+let viewAnim=null;                                  // полёт к точке по двойному клику
+function easeInOut(p){return p<0.5?2*p*p:1-Math.pow(-2*p+2,2)/2;}
 
 function init(){
  scene=new THREE.Scene(); scene.background=new THREE.Color(0x0c0f14);
@@ -95,23 +116,143 @@ function init(){
  grid=new THREE.GridHelper(400,80,0x1e3a2e,0x162230); scene.add(grid);
  addEventListener('resize',()=>{cam.aspect=innerWidth/innerHeight;cam.updateProjectionMatrix();rend.setSize(innerWidth,innerHeight);});
  const el=rend.domElement;
- el.addEventListener('mousedown',e=>{drag=true;lx=e.clientX;ly=e.clientY;});
- addEventListener('mouseup',()=>drag=false);
- addEventListener('mousemove',e=>{if(!drag)return;orbit.yaw-=(e.clientX-lx)*0.006;orbit.pitch=Math.max(0.05,Math.min(1.5,orbit.pitch-(e.clientY-ly)*0.006));lx=e.clientX;ly=e.clientY;});
- el.addEventListener('wheel',e=>{orbit.dist=Math.max(8,Math.min(600,orbit.dist*(e.deltaY>0?1.1:0.9)));e.preventDefault();},{passive:false});
- // ТАЧ: 1 палец — вертеть, 2 пальца (щипок) — зум
- let pinchD=0;
+ el.oncontextmenu=e=>e.preventDefault();       // ПКМ занят вращением
+
+ // МЫШЬ. ЛКМ — тащить карту, ПКМ — вертеть и наклонять. Обработчики только
+ // копят дельты, всё остальное делает tick().
+ let drag=0,lx=0,ly=0,downX=0,downY=0;
+ el.addEventListener('mousedown',e=>{drag=e.buttons;lx=e.clientX;ly=e.clientY;downX=e.clientX;downY=e.clientY;});
+ addEventListener('mouseup',()=>{drag=0;});
+ addEventListener('mousemove',e=>{
+   if(!drag)return;
+   const dx=e.clientX-lx, dy=e.clientY-ly; lx=e.clientX; ly=e.clientY;
+   if(drag&1){acc.panX-=dx; acc.panY-=dy;}      // тащим полотно за собой
+   else{acc.rot-=dx; acc.ang-=dy;}
+   redraw();
+ });
+ el.addEventListener('wheel',e=>{
+   e.preventDefault();
+   acc.zoom += e.deltaMode===1 ? e.deltaY*0.33 : e.deltaY*0.01;   // строки/пиксели
+   redraw();
+ },{passive:false});
+
+ // Двойной клик — плавно подлететь к точке под курсором
+ el.addEventListener('dblclick',e=>{flyTo(e.clientX,e.clientY);});
+
+ // ТАЧ: 1 палец — тащить, 2 пальца — щипок-зум + вращение + наклон.
+ let pinchD=0,pinchA=0,cx0=0,cy0=0,lastTap=0,tapX=0,tapY=0;
+ const tCenter=t=>[(t[0].clientX+t[1].clientX)/2,(t[0].clientY+t[1].clientY)/2];
  el.addEventListener('touchstart',e=>{
-   if(e.touches.length===1){drag=true;lx=e.touches[0].clientX;ly=e.touches[0].clientY;}
-   else if(e.touches.length>=2){drag=false;pinchD=Math.hypot(e.touches[0].clientX-e.touches[1].clientX,e.touches[0].clientY-e.touches[1].clientY);}
+   const t=e.touches;
+   if(t.length===1){drag=1;lx=t[0].clientX;ly=t[0].clientY;
+     const now=performance.now();
+     if(now-lastTap<500&&Math.abs(t[0].clientX-tapX)<20&&Math.abs(t[0].clientY-tapY)<20){flyTo(t[0].clientX,t[0].clientY);}
+     lastTap=now;tapX=t[0].clientX;tapY=t[0].clientY;
+   } else if(t.length>=2){
+     drag=0;
+     pinchD=Math.hypot(t[0].clientX-t[1].clientX,t[0].clientY-t[1].clientY);
+     pinchA=Math.atan2(t[1].clientY-t[0].clientY,t[1].clientX-t[0].clientX);
+     const c=tCenter(t); cx0=c[0]; cy0=c[1];
+   }
  },{passive:false});
  el.addEventListener('touchmove',e=>{
    e.preventDefault();
-   if(e.touches.length===1&&drag){orbit.yaw-=(e.touches[0].clientX-lx)*0.006;orbit.pitch=Math.max(0.05,Math.min(1.5,orbit.pitch-(e.touches[0].clientY-ly)*0.006));lx=e.touches[0].clientX;ly=e.touches[0].clientY;}
-   else if(e.touches.length>=2){const d=Math.hypot(e.touches[0].clientX-e.touches[1].clientX,e.touches[0].clientY-e.touches[1].clientY);if(pinchD>0)orbit.dist=Math.max(8,Math.min(600,orbit.dist*(pinchD/d)));pinchD=d;}
+   const t=e.touches;
+   if(t.length===1&&drag){
+     acc.panX-=t[0].clientX-lx; acc.panY-=t[0].clientY-ly;
+     lx=t[0].clientX; ly=t[0].clientY;
+   } else if(t.length>=2){
+     const d=Math.hypot(t[0].clientX-t[1].clientX,t[0].clientY-t[1].clientY);
+     // щипок применяем СРАЗУ, без инерции: иначе пальцы «плывут» и это раздражает
+     if(pinchD>0&&d>0){CAM.dist*=pinchD/d; CAM.dist=softClamp(CAM.dist,MIN_DIST,MAX_DIST,0.8);}
+     pinchD=d;
+     const a=Math.atan2(t[1].clientY-t[0].clientY,t[1].clientX-t[0].clientX);
+     let da=a-pinchA; if(da>Math.PI)da-=Math.PI*2; if(da<-Math.PI)da+=Math.PI*2;
+     CAM.rot-=da; pinchA=a;
+     const c=tCenter(t); acc.ang-=(c[1]-cy0)*0.7; cx0=c[0]; cy0=c[1];
+   }
+   redraw();
  },{passive:false});
- el.addEventListener('touchend',e=>{if(e.touches.length===0){drag=false;pinchD=0;}});
+ el.addEventListener('touchend',e=>{if(e.touches.length===0){drag=0;pinchD=0;}});
+
+ addEventListener('keydown',e=>{
+   if(e.key==='n'||e.key==='N'){acc.rot=0;CAM.rot=0;redraw();}          // «на север»
+ });
  animate();
+}
+
+// Один шаг «физики» камеры: съедаем долю накопленного, остаток затухает.
+function tick(dt){
+ if(dt>50)dt=50;
+ avgDt=avgDt*0.9+dt*0.1; dt=avgDt;
+ const h=Math.max(1,rend.domElement.clientHeight);
+
+ if(viewAnim){                                   // идёт полёт — ручной ввод не мешаем
+   const p=Math.min(1,(performance.now()-viewAnim.t0)/viewAnim.dur), ep=easeInOut(p);
+   CAM.pos.lerpVectors(viewAnim.fromPos,viewAnim.toPos,ep);
+   CAM.dist=THREE.MathUtils.lerp(viewAnim.fromDist,viewAnim.toDist,ep);
+   if(p>=1)viewAnim=null;
+   redraw();
+ } else {
+   if(acc.panX||acc.panY){                       // скорость панорамирования ~ дистанции
+     const s=damp(0.3,dt), k=s*CAM.dist*1.5/h;
+     const cos=Math.cos(CAM.rot), sin=Math.sin(CAM.rot);
+     CAM.pos.x+=(acc.panX*cos-acc.panY*sin)*k;
+     CAM.pos.z+=(acc.panX*sin+acc.panY*cos)*k;
+     acc.panX*=1-s; acc.panY*=1-s;
+     if(Math.abs(acc.panX)<1e-3)acc.panX=0;
+     if(Math.abs(acc.panY)<1e-3)acc.panY=0;
+   }
+   if(acc.zoom){                                  // щелчок колеса = ровно x1.5
+     const s=damp(0.2,dt);
+     CAM.dist*=Math.pow(1.5,acc.zoom*s);
+     acc.zoom*=1-s; if(Math.abs(acc.zoom)<1e-4)acc.zoom=0;
+   }
+   if(acc.rot){
+     const s=damp(0.3,dt);
+     CAM.rot+=acc.rot*s*6/Math.max(1,rend.domElement.clientWidth);
+     acc.rot*=1-s; if(Math.abs(acc.rot)<1e-4)acc.rot=0;
+   }
+   if(acc.ang){
+     const s=damp(0.3,dt);
+     CAM.angle+=acc.ang*s*3/h;
+     acc.ang*=1-s; if(Math.abs(acc.ang)<1e-4)acc.ang=0;
+   }
+ }
+ // Границы — «резинкой», а не стеной: за них можно заехать, вернёт плавно.
+ CAM.dist=softClamp(CAM.dist,MIN_DIST,MAX_DIST,0.8);
+ CAM.angle=softMax(CAM.angle,maxAngleFor(CAM.dist),0.8);
+ CAM.angle=softClamp(CAM.angle,0.02,Math.PI/2,0.8);
+ while(CAM.rot>Math.PI)CAM.rot-=Math.PI*2;
+ while(CAM.rot<-Math.PI)CAM.rot+=Math.PI*2;
+}
+
+const _rv=new THREE.Vector3(),_ax=new THREE.Vector3(),_up=new THREE.Vector3(0,1,0);
+function applyCamera(){
+ const a=Math.max(1e-4,CAM.angle), d=Math.max(1e-4,CAM.dist);
+ _rv.set(Math.sin(CAM.rot),0,-Math.cos(CAM.rot));
+ _ax.copy(_up).cross(_rv);
+ _rv.applyAxisAngle(_ax,Math.PI/2-a).multiplyScalar(d);
+ cam.position.copy(CAM.pos).sub(_rv);
+ cam.lookAt(CAM.pos);
+ cam.near=THREE.MathUtils.clamp(d/1000,0.05,2);
+ cam.far=THREE.MathUtils.clamp(d*4,2000,d+8000);
+ cam.updateProjectionMatrix();
+}
+
+// Полёт к точке: луч в сцену, и плавно подъезжаем вчетверо ближе.
+const _ray=new THREE.Raycaster(), _ndc=new THREE.Vector2();
+function flyTo(px,py){
+ const r=rend.domElement.getBoundingClientRect();
+ _ndc.set(((px-r.left)/r.width)*2-1, -((py-r.top)/r.height)*2+1);
+ _ray.setFromCamera(_ndc,cam);
+ const hits=_ray.intersectObjects(scene.children.filter(o=>o.isMesh||o.isPoints),true);
+ if(!hits.length)return;
+ viewAnim={t0:performance.now(),dur:520,
+   fromPos:CAM.pos.clone(),toPos:hits[0].point.clone(),
+   fromDist:CAM.dist,toDist:Math.max(CAM.dist*0.25,MIN_DIST)};
+ camFollow=false;
+ redraw();
 }
 function buildWorld(w){
  if(worldMesh){scene.remove(worldMesh);worldMesh=null;}
@@ -226,21 +367,36 @@ function render(){
  if(sel!=='top'){const p=ps.find(x=>x.n===sel);
    if(p){const eye=g2t(p.eye[0],p.eye[1],p.eye[2]);const f=fwd(p.ang[0],p.ang[1]);
      cam.position.copy(eye);cam.lookAt(eye.x+f.x,eye.y+f.y,eye.z+f.z);return;}}
- // Стабильный центр = ЦЕНТРОИД пропов (они не двигаются -> камера не трясётся).
- // Игроков в центр НЕ берём: их дёрганье и давало «вверх-вниз». Центр сглаживаем.
- let sx=0,sy=0,sz=0,sn=0;
- for(let i=0;i<es.length;i++){sx+=es[i].pos[0];sy+=es[i].pos[1];sz+=es[i].pos[2];sn++;}
- let tc = sn ? g2t(sx/sn,sy/sn,sz/sn) : (ps.length? g2t(ps[0].pos[0],ps[0].pos[1],ps[0].pos[2]) : new THREE.Vector3(0,0,0));
- if(!camInit){camCenter.copy(tc);camInit=true;} else {camCenter.lerp(tc,0.04);}
- const c=camCenter, d=orbit.dist;
- cam.position.set(c.x+d*Math.cos(orbit.pitch)*Math.cos(orbit.yaw), c.y+d*Math.sin(orbit.pitch), c.z+d*Math.cos(orbit.pitch)*Math.sin(orbit.yaw));
- cam.lookAt(c);
+ // Первый кадр: ставим цель камеры в центроид пропов, дальше цель двигает
+ // только пользователь — иначе карта «уплывает» под руками, стоит кому-то
+ // заспавнить проп в другом конце города.
+ if(!camInit){
+   let sx=0,sy=0,sz=0,sn=0;
+   for(let i=0;i<es.length;i++){sx+=es[i].pos[0];sy+=es[i].pos[1];sz+=es[i].pos[2];sn++;}
+   if(sn||ps.length){
+     const tc = sn ? g2t(sx/sn,sy/sn,sz/sn) : g2t(ps[0].pos[0],ps[0].pos[1],ps[0].pos[2]);
+     CAM.pos.copy(tc); camCenter.copy(tc); camInit=true; redraw();
+   }
+ }
+ applyCamera();
 }
 let lastT=0,staleN=0,frames=0,fpsT=performance.now();
-function animate(){requestAnimationFrame(animate);render();rend.render(scene,cam);
- frames++;const now=performance.now();if(now-fpsT>1000){document.getElementById('fps').textContent=frames+' fps';frames=0;fpsT=now;}}
+let lastFrame=performance.now(), lastChange=performance.now();
+function redraw(){lastChange=performance.now();}
 
-async function poll(){try{const r=await fetch('state',{cache:'no-store'});const s=await r.json();state=s;
+// Рендерим на полной частоте секунду после любого шевеления, дальше — раз в
+// 50мс. Картинка живая, а телефон не греется.
+function animate(){
+ requestAnimationFrame(animate);
+ const now=performance.now(), dt=now-lastFrame;
+ tick(dt);
+ if(dt<50 && now-lastChange>1000) return;
+ lastFrame=now;
+ render(); rend.render(scene,cam);
+ frames++; if(now-fpsT>1000){document.getElementById('fps').textContent=frames+' fps';frames=0;fpsT=now;}
+}
+
+async function poll(){try{const r=await fetch('state',{cache:'no-store'});const s=await r.json();state=s;redraw();
    document.getElementById('map').textContent=s.map||'—';
    document.getElementById('cnt').textContent=(s.ents||[]).length;
    document.getElementById('np').textContent=(s.players||[]).length;

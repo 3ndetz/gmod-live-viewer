@@ -7,7 +7,10 @@ agibox_viewer — принимает поток состояния мира от
   POST /ingest  -> Lua шлёт сюда кадр
 """
 import os
+import re
+import struct
 import threading
+import zlib
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,6 +23,107 @@ PORT = int(os.environ.get("VIEWER_PORT", "8300"))
 BSP_CANDIDATES = ["/server/garrysmod/cache/map_pack.bsp"]
 _world3d = None          # bytes: подряд float32 вершин треугольников
 _world3d_lock = threading.Lock()
+
+
+# ТЕКСТУРЫ КАРТЫ. В самом BSP их нет — во встроенном pakfile лежат в основном
+# кубмапы, а поверхности берутся из VPK игры. Открываем их на чтение и
+# достаём VMT (описание материала) -> $basetexture -> VTF -> распаковка.
+_texset = None
+_texcache = {}          # имя материала -> PNG-байты или None
+_geom = None            # (buf, groups, mats, tris)
+_geom_lock = threading.Lock()
+TEX_MAX = 256           # больше вьюеру ни к чему, а трафик экономит заметно
+
+
+def _vpks():
+    global _texset
+    if _texset is None:
+        import glob
+        import vpk
+        paths = sorted(glob.glob("/server/*/*_dir.vpk")) + sorted(glob.glob("/server/garrysmod/*_dir.vpk"))
+        _texset = vpk.VPKSet(paths)
+        print("[viewer] VPK: %d файлов" % len(_texset), flush=True)
+    return _texset
+
+
+def _basetexture(vmt_bytes):
+    """Из VMT достаём $basetexture. Формат вольный, поэтому просто ищем ключ."""
+    txt = vmt_bytes.decode("latin-1", "replace")
+    m = re.search(r'"?\$basetexture"?\s+"?([^"\r\n]+)"?', txt, re.I)
+    return m.group(1).strip().replace("\\", "/") if m else None
+
+
+def _png(w, h, rgb):
+    """PNG без внешних библиотек: zlib есть в стандартной поставке."""
+    raw = b"".join(b"\x00" + rgb[y * w * 3:(y + 1) * w * 3] for y in range(h))
+    def chunk(tag, body):
+        return (struct.pack(">I", len(body)) + tag + body
+                + struct.pack(">I", zlib.crc32(tag + body) & 0xFFFFFFFF))
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6))
+            + chunk(b"IEND", b""))
+
+
+def _shrink(w, h, rgb, limit=TEX_MAX):
+    if max(w, h) <= limit:
+        return w, h, rgb
+    step = (max(w, h) + limit - 1) // limit
+    nw, nh = max(1, w // step), max(1, h // step)
+    out = bytearray(nw * nh * 3)
+    for y in range(nh):
+        sy = y * step
+        for x in range(nw):
+            si = (sy * w + x * step) * 3
+            di = (y * nw + x) * 3
+            out[di:di + 3] = rgb[si:si + 3]
+    return nw, nh, bytes(out)
+
+
+def texture_png(matname):
+    """PNG текстуры материала карты (или None, если не нашлось)."""
+    key = matname.lower()
+    if key in _texcache:
+        return _texcache[key]
+    png = None
+    try:
+        import vtf
+        vs = _vpks()
+        raw = vs.read("materials/%s.vmt" % key)
+        tex = _basetexture(raw) if raw else None
+        if not tex:
+            tex = key                       # бывает, что материал и есть текстура
+        vtf_raw = vs.read("materials/%s.vtf" % tex.lower())
+        if vtf_raw:
+            dec = vtf.decode(vtf_raw)
+            if dec:
+                w, h, rgb = _shrink(*dec)
+                png = _png(w, h, rgb)
+    except Exception as e:
+        print("[viewer] текстура %s: %r" % (matname, e), flush=True)
+    _texcache[key] = png
+    return png
+
+
+def _build_geometry():
+    """Геометрия карты с UV и разбивкой по материалам (считается один раз)."""
+    global _geom
+    with _geom_lock:
+        if _geom is not None:
+            return _geom
+        try:
+            import bsp
+            for p in BSP_CANDIDATES:
+                if os.path.exists(p):
+                    buf, groups, mats, tris = bsp.world_geometry(p)
+                    print("[viewer] геометрия с UV: %d тр., %d материалов"
+                          % (tris, len(groups)), flush=True)
+                    _geom = (buf, groups, mats)
+                    return _geom
+        except Exception as e:
+            print("[viewer] геометрия с UV не собралась: %r" % e, flush=True)
+        _geom = (b"", [], [])
+        return _geom
 
 
 def _build_world3d():
@@ -64,6 +168,10 @@ PAGE = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
  <div><b>AgiBox viewer</b> <span class="k" id="fps"></span></div>
  <div class="k">карта: <span id="map">—</span> · энтить: <span id="cnt">0</span> · игроки: <span id="np">0</span> · мир: <span id="cnt3d">—</span></div>
  <div>камера: <select id="cam"><option value="top">обзор сверху</option></select></div>
+ <div class="k">вид: <label><input type="checkbox" id="wire"> каркас</label>
+   <label><input type="checkbox" id="ghost"> прозрачно</label>
+   <label><input type="checkbox" id="tex"> текстуры</label>
+   <label><input type="checkbox" id="models" checked> модели</label></div>
  <div class="k">ЛКМ — тащить карту · ПКМ — вертеть · колесо — зум<br>двойной клик — подлететь · N — на север</div>
  <div class="leg">
   <span style="color:#38d060">▮</span> игрок&nbsp; <span style="color:#4a7bd0">▮</span> бот&nbsp; <span style="color:#d05a4a">▮</span> взрывчатка<br>
@@ -79,7 +187,7 @@ function fwd(pitch,yaw){const p=pitch*Math.PI/180,y=yaw*Math.PI/180;
   return new THREE.Vector3(Math.cos(p)*Math.cos(y), -Math.sin(p), -Math.cos(p)*Math.sin(y));} // уже в three-осях
 
 let scene,cam,rend,grid,worldMesh=null;
-let entMeshes=[],plMeshes=[],plLabels=[];
+let entMeshes=[],plMeshes=[],plLabels=[],plBones=[];
 let camCenter=new THREE.Vector3(), camInit=false;
 let state={players:[],ents:[]};
 
@@ -177,8 +285,91 @@ function init(){
 
  addEventListener('keydown',e=>{
    if(e.key==='n'||e.key==='N'){acc.rot=0;CAM.rot=0;redraw();}          // «на север»
+   if(e.key==='f'||e.key==='F'){const c=document.getElementById('wire');c.checked=!c.checked;applyView();}
+   if(e.key==='g'||e.key==='G'){const c=document.getElementById('ghost');c.checked=!c.checked;applyView();}
  });
+ document.getElementById('wire').addEventListener('change',applyView);
+ document.getElementById('ghost').addEventListener('change',applyView);
+ document.getElementById('tex').addEventListener('change',toggleTextures);
  animate();
+}
+
+// ТЕКСТУРЫ КАРТЫ. Геометрия с UV лежит отдельно (/geom), разбивка по
+// материалам — в /geommeta, сами картинки достаются из VPK игры (/tex?m=...).
+// Всё это тяжелее обычного меша, поэтому грузим ТОЛЬКО по галке и только для
+// самых больших материалов: хвост из мелких даст сотни запросов ради пикселей,
+// которых на экране не видно.
+const TEX_GROUPS = 60;
+let texMesh=null, texLoading=false;
+async function toggleTextures(){
+ const on=document.getElementById('tex').checked;
+ if(!on){
+   if(texMesh){texMesh.visible=false;}
+   if(world3dMesh)world3dMesh.visible=true;
+   redraw(); return;
+ }
+ if(texMesh){texMesh.visible=true; if(world3dMesh)world3dMesh.visible=false; redraw(); return;}
+ if(texLoading)return; texLoading=true;
+ document.getElementById('err').textContent='гружу текстуры карты...';
+ try{
+   const [gb,gm]=await Promise.all([
+     fetch('geom').then(r=>r.arrayBuffer()),
+     fetch('geommeta').then(r=>r.json())]);
+   const f=new Float32Array(gb), n=f.length/5;
+   const pos=new Float32Array(n*3), uv=new Float32Array(n*2);
+   for(let i=0;i<n;i++){
+     const v=g2t(f[i*5],f[i*5+1],f[i*5+2]);
+     pos[i*3]=v.x; pos[i*3+1]=v.y; pos[i*3+2]=v.z;
+     uv[i*2]=f[i*5+3]; uv[i*2+1]=-f[i*5+4];      // V в three идёт вверх
+   }
+   const geo=new THREE.BufferGeometry();
+   geo.setAttribute('position',new THREE.BufferAttribute(pos,3));
+   geo.setAttribute('uv',new THREE.BufferAttribute(uv,2));
+   geo.computeVertexNormals();
+
+   const loader=new THREE.TextureLoader();
+   const mats=[], groups=gm.groups||[];
+   groups.forEach((g,i)=>{
+     geo.addGroup(g.start,g.count,i);
+     const m=new THREE.MeshLambertMaterial({color:0x9aa2ad,side:THREE.DoubleSide});
+     mats.push(m);
+     if(i<TEX_GROUPS&&g.m){                       // текстуру тянем лениво
+       loader.load('tex?m='+encodeURIComponent(g.m),t=>{
+         t.wrapS=t.wrapT=THREE.RepeatWrapping;
+         m.map=t; m.color.setHex(0xffffff); m.needsUpdate=true; redraw();
+       },undefined,()=>{});
+     }
+   });
+   texMesh=new THREE.Mesh(geo,mats);
+   scene.add(texMesh);
+   if(world3dMesh)world3dMesh.visible=false;
+   document.getElementById('err').textContent='';
+ }catch(e){
+   document.getElementById('err').textContent='текстуры не загрузились';
+   document.getElementById('tex').checked=false;
+ }
+ texLoading=false; redraw();
+}
+
+// Каркас и прозрачность: сквозь стены видно, что происходит внутри зданий.
+// Применяем ко ВСЕМ материалам сцены, включая те, что появятся позже.
+let viewWire=false, viewGhost=false;
+function applyView(){
+ viewWire=document.getElementById('wire').checked;
+ viewGhost=document.getElementById('ghost').checked;
+ scene.traverse(o=>{
+   if(!o.material||o.isSprite||o.isLineSegments)return;
+   const mats=Array.isArray(o.material)?o.material:[o.material];
+   mats.forEach(m=>{
+     if(m.wireframe!==undefined)m.wireframe=viewWire;
+     const world = (o===world3dMesh||o===worldMesh);
+     m.transparent = viewGhost || world;
+     m.opacity = viewGhost ? (world?0.22:0.55) : (world?0.92:1);
+     m.depthWrite = !viewGhost;
+     m.needsUpdate=true;
+   });
+ });
+ redraw();
 }
 
 // Один шаг «физики» камеры: съедаем долю накопленного, остаток затухает.
@@ -343,6 +534,28 @@ function render(){
  const es=state.ents||[], ps=state.players||[];
  sync(entMeshes,es,()=>{const m=box({x:1,y:1,z:1},0x6b7683);scene.add(m);return m;});
  for(let i=0;i<es.length;i++){const e=es[i],mh=entMeshes[i];
+   // Если сервер прислал НАСТОЯЩУЮ физ-сетку (рядом с игроками он это делает),
+   // рисуем её вместо коробки: у дивана или машины форма совсем не кубическая.
+   if(e.mesh&&e.mesh.length>=9){
+     const key=e.m+':'+e.mesh.length;
+     if(mh._meshKey!==key){
+       const pos=new Float32Array(e.mesh.length);
+       for(let k=0;k<e.mesh.length;k+=3){
+         pos[k]=e.mesh[k]*S; pos[k+1]=e.mesh[k+2]*S; pos[k+2]=-e.mesh[k+1]*S;  // Z-up -> Y-up
+       }
+       const g=new THREE.BufferGeometry();
+       g.setAttribute('position',new THREE.BufferAttribute(pos,3));
+       g.computeVertexNormals();
+       if(mh.geometry)mh.geometry.dispose();
+       mh.geometry=g; mh._meshKey=key;
+       if(mh.children[0])mh.children[0].visible=false;   // рёбра коробки не нужны
+     }
+     mh.scale.set(1,1,1);
+     mh.position.copy(g2t(e.pos[0],e.pos[1],e.pos[2]));
+     mh.rotation.set(0,-e.ang[1]*Math.PI/180,0);
+     mh.material.color.setHex(e.c.indexOf('m9k_')===0?0xd05a4a:(e.c.indexOf('npc_')===0?0x8a5ad0:0x8a94a3));
+     continue;
+   }
    const sx=Math.max(1,(e.mx[0]-e.mn[0]))*S, sy=Math.max(1,(e.mx[2]-e.mn[2]))*S, sz=Math.max(1,(e.mx[1]-e.mn[1]))*S;
    mh.scale.set(sx,sy,sz);
    const cx=(e.mn[0]+e.mx[0])/2, cy=(e.mn[1]+e.mx[1])/2, cz=(e.mn[2]+e.mx[2])/2;
@@ -354,8 +567,45 @@ function render(){
  }
  sync(plMeshes,ps,()=>{const m=box({x:1.2,y:2.0,z:1.2},0x38d060);const n=new THREE.Mesh(new THREE.ConeGeometry(0.4,1.4,8),new THREE.MeshLambertMaterial({color:0xffe08a}));n.rotation.x=Math.PI/2;n.position.z=1.2;m.add(n);scene.add(m);return m;});
  sync(plLabels,ps,()=>{const s=makeLabelSprite(' ');scene.add(s);return s;});
+ // ФИГУРА ИГРОКА из хитбоксов костей: голова, грудь, руки, ноги. Полноценную
+ // MDL-модель сюда не утащить, а это узнаваемый человечек — и честный, ведь
+ // именно по этим коробкам игра считает попадания.
+ const wantModels=(document.getElementById('models')||{}).checked!==false;
+ sync(plBones,ps,()=>{const g=new THREE.Group();scene.add(g);return g;});
+ for(let i=0;i<ps.length;i++){
+   const p=ps[i], grp=plBones[i];
+   const hb=(wantModels&&p.hb)?p.hb:[];
+   grp.visible=hb.length>0;
+   while(grp.children.length<hb.length){
+     grp.add(new THREE.Mesh(new THREE.BoxGeometry(1,1,1),
+       new THREE.MeshLambertMaterial({color:0x38d060})));
+   }
+   for(let k=0;k<grp.children.length;k++){
+     const b=grp.children[k];
+     b.visible=k<hb.length;
+     if(!b.visible)continue;
+     const h=hb[k];
+     const sx=Math.max(1,h.mx[0]-h.mn[0])*S, sy=Math.max(1,h.mx[2]-h.mn[2])*S, sz=Math.max(1,h.mx[1]-h.mn[1])*S;
+     b.scale.set(sx,sy,sz);
+     const cx=(h.mn[0]+h.mx[0])/2, cy=(h.mn[1]+h.mx[1])/2, cz=(h.mn[2]+h.mx[2])/2;
+     const yaw=h.a[1]*Math.PI/180, cs=Math.cos(yaw), sn=Math.sin(yaw);
+     b.position.copy(g2t(h.p[0]+cx*cs-cy*sn, h.p[1]+cx*sn+cy*cs, h.p[2]+cz));
+     b.rotation.set(0,-yaw,0);
+     b.material.color.setHex(p.bot?0x4a7bd0:0x38d060);
+   }
+ }
  for(let i=0;i<ps.length;i++){const p=ps[i],mh=plMeshes[i];
-   mh.position.copy(g2t(p.pos[0],p.pos[1],p.pos[2]+34));
+   mh.visible=!(wantModels&&p.hb&&p.hb.length);   // есть фигура — коробка не нужна
+   // Габарит берём тот, что прислал сервер (реальный хитбокс игрока), а не
+   // выдуманную коробку: раньше человек рисовался «на глаз».
+   if(p.mn&&p.mx){
+     mh.scale.set(Math.max(1,p.mx[0]-p.mn[0])*S/1.2,
+                  Math.max(1,p.mx[2]-p.mn[2])*S/2.0,
+                  Math.max(1,p.mx[1]-p.mn[1])*S/1.2);
+     mh.position.copy(g2t(p.pos[0],p.pos[1],p.pos[2]+(p.mx[2]+p.mn[2])/2));
+   } else {
+     mh.position.copy(g2t(p.pos[0],p.pos[1],p.pos[2]+34));
+   }
    mh.rotation.set(0,-p.ang[1]*Math.PI/180,0);
    mh.material.color.setHex(p.bot?0x4a7bd0:(p.alive?0x38d060:0x555b66));
    const nm=(p.bot?'[bot] ':'')+p.n+(p.alive?'':' †'), lb=plLabels[i];
@@ -428,6 +678,48 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
 
     def do_GET(self):
+        # Геометрия с UV + разбивка по материалам (для режима «текстуры»)
+        if self.path.startswith("/geom"):
+            buf, groups, mats = _build_geometry()
+            if self.path.startswith("/geommeta"):
+                import json as _json
+                body = _json.dumps({
+                    "groups": [{"m": mats[td] if 0 <= td < len(mats) else "",
+                                "start": st, "count": n} for td, st, n in groups],
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(200 if buf else 404)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "public, max-age=600")
+            self.send_header("Content-Length", str(len(buf)))
+            self.end_headers()
+            if buf:
+                self.wfile.write(buf)
+            return
+
+        # Текстура материала карты: /tex?m=brick/brickwall003a
+        if self.path.startswith("/tex"):
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            name = (q.get("m", [""])[0] or "").strip()
+            png = texture_png(name) if name else None
+            if not png:
+                self.send_response(404); self.end_headers(); return
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("Content-Length", str(len(png)))
+            self.end_headers()
+            self.wfile.write(png)
+            return
+
         if self.path.startswith("/world3d"):
             buf = _build_world3d()
             self.send_response(200 if buf else 404)
